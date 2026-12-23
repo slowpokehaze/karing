@@ -1259,7 +1259,9 @@ class _HomeScreenState extends LasyRenderingState<HomeScreen>
   Future<void> _onEventLatencyUpdate(Set<ServerConfigGroupItem> groups) async {
     bool reload = false;
     for (var group in groups) {
-      if (group.enable && group.testLatencyAutoRemove) {
+      if (group.enable &&
+          (group.testLatencyAutoRemove ||
+              SettingManager.getConfig().autoSelect.filter)) {
         reload = true;
         break;
       }

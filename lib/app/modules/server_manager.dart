@@ -1366,6 +1366,7 @@ class ServerManager {
       }
     }
     if (_testingOutboundServerLatency.isEmpty) {
+      final autoSelect = SettingManager.getConfig().autoSelect;
       for (var item in _serverConfig.items) {
         if (item.testLatencyAutoRemove) {
           bool change = item.removeLatencyError();
@@ -1375,6 +1376,15 @@ class ServerManager {
             );
             _latencyUpdatedConfigs.add(item);
           }
+        } else if (autoSelect.filter &&
+            item.enable &&
+            _updateLatencyCount > 0) {
+          // Apply the freshly updated quality/latency results to the
+          // URL-test group as well, not only when auto-remove is enabled.
+          _latencyUpdatedConfigs.removeWhere(
+            (element) => element.groupid == item.groupid,
+          );
+          _latencyUpdatedConfigs.add(item);
         }
       }
       if (_latencyUpdatedConfigs.isNotEmpty &&
@@ -1469,28 +1479,91 @@ class ServerManager {
     }
     var settings = SettingManager.getConfig();
     late ReturnResult<String> result;
-    int tryTimes = item.testLatencyAutoRemove ? 3 : 1;
-    for (int times = 0; times < tryTimes; ++times) {
-      result = await ClashApi.getDelay(
-        settings.proxy.controlPort,
-        tag,
-        settings.urlTestTimeout,
-        targetUrl: settings.urlTest,
-      );
-      if (result.error == null) {
-        if (settings.latencyCheckResoveIP) {
-          ReturnResult<HttpRequestResponse> httpresult =
-              await ClashApi.getHttpRequestByProxy(
-                settings.proxy.controlPort,
-                tag,
-                "https://checkip.amazonaws.com",
-              );
-          if (httpresult.error == null) {
-            config.outletip = httpresult.data!.body.trim();
+    if (settings.autoSelect.filter) {
+      // When "Filter Invalid Servers" is enabled, a single low-latency probe
+      // is not enough: a node may work for one request and still time out or
+      // jitter on the next ones. Require at least 2/3 successful probes and
+      // bound the latency spread before treating the node as healthy.
+      const int probeCount = 3;
+      const int maxJitterMs = 250;
+      int successCount = 0;
+      int numericCount = 0;
+      int delaySum = 0;
+      int? minDelay;
+      int? maxDelay;
+      String? lastError;
+      for (int times = 0; times < probeCount; ++times) {
+        final probe = await ClashApi.getDelay(
+          settings.proxy.controlPort,
+          tag,
+          settings.urlTestTimeout,
+          targetUrl: settings.urlTest,
+        );
+        if (probe.error == null) {
+          successCount++;
+          final match = RegExp(r'\d+').firstMatch(probe.data ?? "");
+          if (match != null) {
+            final delay = int.parse(match.group(0)!);
+            numericCount++;
+            delaySum += delay;
+            if (minDelay == null || delay < minDelay) {
+              minDelay = delay;
+            }
+            if (maxDelay == null || delay > maxDelay) {
+              maxDelay = delay;
+            }
           }
+        } else {
+          lastError = probe.error!.message;
         }
-
-        break;
+      }
+      final int jitterMs = (minDelay == null || maxDelay == null)
+          ? 0
+          : maxDelay - minDelay;
+      if (successCount >= 2 &&
+          numericCount >= 2 &&
+          minDelay != null &&
+          maxDelay != null &&
+          jitterMs <= maxJitterMs) {
+        final avgDelay = (delaySum / numericCount).round();
+        result = ReturnResult(data: avgDelay.toString());
+      } else if (successCount >= 2 && jitterMs > maxJitterMs) {
+        result = ReturnResult(
+          error: ReturnResultError(
+            "unstable connection: jitter ${jitterMs}ms > ${maxJitterMs}ms",
+          ),
+        );
+      } else {
+        result = ReturnResult(
+          error: ReturnResultError(
+            lastError ??
+                "unstable connection: ${successCount}/${probeCount} probes succeeded",
+          ),
+        );
+      }
+    } else {
+      int tryTimes = item.testLatencyAutoRemove ? 3 : 1;
+      for (int times = 0; times < tryTimes; ++times) {
+        result = await ClashApi.getDelay(
+          settings.proxy.controlPort,
+          tag,
+          settings.urlTestTimeout,
+          targetUrl: settings.urlTest,
+        );
+        if (result.error == null) {
+          break;
+        }
+      }
+    }
+    if (result.error == null && settings.latencyCheckResoveIP) {
+      ReturnResult<HttpRequestResponse> httpresult =
+          await ClashApi.getHttpRequestByProxy(
+            settings.proxy.controlPort,
+            tag,
+            "https://checkip.amazonaws.com",
+          );
+      if (httpresult.error == null) {
+        config.outletip = httpresult.data!.body.trim();
       }
     }
     _updateLatencyCount++;
